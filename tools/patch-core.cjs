@@ -3,7 +3,8 @@
 // ============================================================================
 // ZCode 拖拽建项目补丁 - 核心引擎（自动生成，请勿手改；生成器 make-patcher.cjs）
 // 功能：把「拖文件夹到侧边栏自动添加为项目」补丁打进本机已安装的 ZCode。
-// 目标版本：ZCode 4.1.2.11125（Windows）。其他版本由锚点校验自动拦截。
+// 平台：仅 Windows。版本：不锁版本号——任何 ZCode 版本都会尝试安装，
+// 注入点与依赖符号匹配即装；该版本内部结构不同时安全拒绝（不修改任何文件）。
 //
 // 用法（通常由 install.bat / uninstall.bat 调用）：
 //   node patch-core.cjs install    打补丁（自动备份、失败自动回滚）
@@ -17,7 +18,7 @@ const path = require('path');
 const os = require('os');
 const { execFileSync, spawn } = require('child_process');
 
-// ---- 从已验证构建中逐字节提取的注入内容（ZCode 4.1.2.11125）----
+// ---- 从已验证构建（来源 ZCode 4.1.2.11125）逐字节提取的注入内容 ----
 const MAIN_ANCHOR = "Re.handle(R.OpenExternalFile,async(n,s)=>Vf(s,e.logger,e.confirmExecutableFileOpen))";
 const MAIN_INSERT = ",Re.handle(\"zcode:open-workspace-from-drop\",async(n,s)=>{if(typeof s!==\"string\"||!Qp(s)){e.logger.warn(\"[drag-drop] \u62d6\u653e\u76ee\u5f55\u65e0\u6548\uff0c\u5df2\u5ffd\u7565\",{path:String(s).slice(0,300)});return{opened:!1}}e.logger.info(\"[drag-drop] \u6536\u5230\u62d6\u653e\u6253\u5f00\u5de5\u4f5c\u533a\u8bf7\u6c42\",{path:s});try{rm(s,e.logger,{allowWithoutReadyWindow:!0})}catch(t){e.logger.error(\"[drag-drop] \u6253\u5f00\u5931\u8d25\",{error:t instanceof Error?t.message:String(t)})}return{opened:!0}})";
 const PRELOAD_ANCHOR = ",notifyRendererReady:s(()=>y.ipcRenderer.send(v.RendererReady),\"notifyRendererReady\")";
@@ -224,15 +225,15 @@ async function cmdInstall(opts) {
   }
   if (st.patchedMain || st.patchedBridge || st.patchedIife) fail('检测到不完整的旧补丁，请先运行 uninstall 恢复原版，再重新 install');
 
-  // ---- 版本适配校验（不动任何文件） ----
-  log('校验 ZCode 版本适配 ...');
+  // ---- 注入点校验（不动任何文件；不按版本号拦截） ----
+  log('校验注入点匹配 ...');
   let main = asarLib.extractFile(asarPath, toAsar(MAIN_FILE)).toString('utf8');
   let preload = asarLib.extractFile(asarPath, toAsar(PRELOAD_FILE)).toString('utf8');
-  if (!main.includes(MAIN_ANCHOR)) fail('当前 ZCode 版本未适配本补丁（主进程锚点不匹配，预期 4.1.2.11125）。未做任何修改。', 2);
-  if (main.split(MAIN_ANCHOR).length !== 2) fail('主进程锚点不唯一，为安全起见中止', 2);
-  for (const sym of ['function Qp(', 'function rm(']) if (!main.includes(sym)) fail('主进程缺少依赖符号 ' + sym + '，版本不适配，中止', 2);
-  if (!preload.includes(PRELOAD_ANCHOR)) fail('preload 锚点不匹配，版本不适配，中止', 2);
-  if (!preload.includes('getPathForFile')) fail('preload 缺少 getPathForFile，版本不适配，中止', 2);
+  if (!main.includes(MAIN_ANCHOR)) fail('主进程注入点未找到（该版本内部结构与补丁不兼容）。未做任何修改。', 2);
+  if (main.split(MAIN_ANCHOR).length !== 2) fail('主进程注入点不唯一，为安全起见中止', 2);
+  for (const sym of ['function Qp(', 'function rm(']) if (!main.includes(sym)) fail('主进程缺少依赖符号 ' + sym + '（该版本内部结构不同），中止', 2);
+  if (!preload.includes(PRELOAD_ANCHOR)) fail('preload 注入点未找到（该版本内部结构不同），中止', 2);
+  if (!preload.includes('getPathForFile')) fail('preload 缺少 getPathForFile（该版本内部结构不同），中止', 2);
   const files = asarLib.listPackage(asarPath);
   const entryCount = files.length;
   const assets = files.map(normEntry).filter(f => f.startsWith('out/renderer/assets/') && f.endsWith('.js'));
@@ -241,8 +242,8 @@ async function cmdInstall(opts) {
     const s = asarLib.extractFile(asarPath, toAsar(f)).toString('utf8');
     if (s.includes('project-section') && s.length > biggest) { biggest = s.length; rbPath = f; }
   }
-  if (!rbPath) fail('未找到侧边栏渲染 bundle（含 project-section），版本不适配，中止', 2);
-  log('  适配通过（条目 ' + entryCount + '，渲染 bundle: ' + rbPath + '）');
+  if (!rbPath) fail('未找到侧边栏渲染 bundle（含 project-section，该版本内部结构不同），中止', 2);
+  log('  注入点校验通过（条目 ' + entryCount + '，渲染 bundle: ' + rbPath + '）');
 
   if (!opts.noStart) stopZcode(root);
   const bak = backupAsar(root);
@@ -367,6 +368,7 @@ async function cmdStatus() {
 // ---------- 入口 ----------
 (async () => {
   try {
+    if (process.platform !== 'win32') fail('仅支持 Windows（当前平台: ' + process.platform + '）', 2);
     const cmd = process.argv[2] || 'status';
     const opts = { noStart: process.argv.includes('--no-start') };
     if (cmd === 'install') process.exit(await cmdInstall(opts));

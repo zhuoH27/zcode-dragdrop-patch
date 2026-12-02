@@ -7,7 +7,7 @@
 #   exit 0 + line "ZDP-RESULT: ALREADY-INSTALLED" -> already patched, nothing to do (idempotent)
 #   exit 2 + line "ZDP-RESULT: NOT-ADAPTED"       -> target ZCode version not supported; NO file was modified
 #   exit 1 + line "ZDP-RESULT: FAILED"            -> failure (details printed above); auto rollback done
-# Supported: ZCode 4.1.2.11125 (Windows).
+# Supported: any ZCode version on Windows (anchor-based; refuses safely on incompatible builds).
 # This file must stay ASCII-only / BOM-less UTF-8 (a BOM breaks "irm | iex").
 # ============================================================================
 $ErrorActionPreference = 'Stop'

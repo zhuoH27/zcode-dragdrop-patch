@@ -1,7 +1,8 @@
 # AGENTS.md — 给 AI Agent 的操作契约
 
 本仓库给 Windows 版 ZCode 安装「拖文件夹到侧边栏自动创建项目」补丁。
-**支持版本：ZCode 4.1.2.11125（Windows）。** 引擎会自动校验适配性，其他版本会安全拒绝。
+**支持所有 Windows 版 ZCode（不锁版本号，仅限 Windows）。** 引擎按注入点自动校验：匹配即装；
+内部结构不同的版本会安全拒绝（`NOT-ADAPTED`，未修改任何文件）。
 
 ## 安装（一条命令，幂等）
 
@@ -16,7 +17,7 @@ powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zc
 |---|---|---|---|
 | 0 | `ZDP-RESULT: INSTALLED` | 安装成功，ZCode 自动重启 | 成功；提醒用户先保存工作（安装会先关闭 ZCode） |
 | 0 | `ZDP-RESULT: ALREADY-INSTALLED` | 已安装过，幂等无操作 | 视为成功，不要重复安装 |
-| 2 | `ZDP-RESULT: NOT-ADAPTED` | 版本不适配，**未修改任何文件** | 停止，如实告知用户，勿用其他手段改 ZCode |
+| 2 | `ZDP-RESULT: NOT-ADAPTED` | 目标不受支持（非 Windows，或该版本内部结构与注入点不匹配），**未修改任何文件** | 停止，如实告知用户，勿用其他手段改 ZCode |
 | 1 | `ZDP-RESULT: FAILED` | 失败（上方有详情），已自动回滚 | 报告输出内容；两次失败即如实上报，勿降级目标 |
 
 ## 验证
