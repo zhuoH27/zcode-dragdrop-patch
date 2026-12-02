@@ -1,9 +1,14 @@
 # ============================================================================
-# ZCode 拖拽建项目补丁 - 一键安装（供人和 AI agent 使用）
-# 用法: powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zcode-dragdrop-patch/main/install.ps1 | iex"
-# 成功标志: 输出「安装完成」；ZCode 自动重启。已安装时输出「补丁已安装，无需重复」(幂等)。
-# 支持版本: ZCode 4.1.2.11125 (Windows)。其他版本引擎会输出「未适配」并自动中止，不修改任何文件。
-# 注意: 本文件必须是无 BOM 的 UTF-8（irm | iex 方式下 BOM 会被当作命令执行）。
+# ZCode Drag-Folder-to-Sidebar Patch - one-line installer (for humans & AI agents)
+# Usage: powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zcode-dragdrop-patch/main/install.ps1 | iex"
+#
+# Machine-readable contract (ASCII, console-safe):
+#   exit 0 + line "ZDP-RESULT: INSTALLED"         -> patch installed, ZCode restarted
+#   exit 0 + line "ZDP-RESULT: ALREADY-INSTALLED" -> already patched, nothing to do (idempotent)
+#   exit 2 + line "ZDP-RESULT: NOT-ADAPTED"       -> target ZCode version not supported; NO file was modified
+#   exit 1 + line "ZDP-RESULT: FAILED"            -> failure (details printed above); auto rollback done
+# Supported: ZCode 4.1.2.11125 (Windows).
+# This file must stay ASCII-only / BOM-less UTF-8 (a BOM breaks "irm | iex").
 # ============================================================================
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
@@ -27,44 +32,44 @@ function Find-ZCodeRoot {
     return $null
 }
 
-# ---- 0) 定位 ZCode ----
+# ---- 0) locate ZCode ----
 $root = Find-ZCodeRoot
-if (-not $root) { Write-Host '[X] 未找到 ZCode 安装目录。可设置环境变量 ZCODE_ROOT 后重试。'; exit 1 }
-Write-Host "[i] ZCode 安装目录: $root"
+if (-not $root) { Write-Host '[X] ZCode installation not found. Set ZCODE_ROOT and retry.'; exit 1 }
+Write-Host "[i] ZCode root: $root"
 
-# ---- 0.5) 权限提升（Program Files 需要管理员；经 ZDP_ELEVATED 防循环） ----
+# ---- 0.5) elevation (Program Files needs admin; ZDP_ELEVATED prevents loops) ----
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin -and $root -match 'Program Files' -and -not $env:ZDP_ELEVATED) {
-    Write-Host '[i] 需要管理员权限，正在请求提权...'
+    Write-Host '[i] Admin rights required, requesting elevation...'
     Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile", "-Command", "`$env:ZDP_ELEVATED=1; irm https://raw.githubusercontent.com/$repo/main/install.ps1 | iex"
     exit 0
 }
 
-# ---- 1) 下载源码包到临时目录（带重试） ----
+# ---- 1) download source package (with retry) ----
 $tmp = Join-Path $env:TEMP ('zdp-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     $zip = Join-Path $tmp 'src.zip'
-    Write-Host '[i] 下载补丁包...'
+    Write-Host '[i] Downloading patch package...'
     $ok = $false
     foreach ($n in 1..3) {
         try {
             Invoke-WebRequest -Uri "https://github.com/$repo/archive/refs/heads/main.zip" -OutFile $zip -UseBasicParsing
             $ok = $true; break
         } catch {
-            Write-Host "[i] 下载失败(第 $n 次): $($_.Exception.Message)"
+            Write-Host "[i] Download attempt $n failed: $($_.Exception.Message)"
             if ($n -lt 3) { Start-Sleep -Seconds 2 }
         }
     }
-    if (-not $ok) { Write-Host '[X] 下载补丁包失败，请检查网络后重试。'; exit 1 }
+    if (-not $ok) { Write-Host '[X] Download failed. Check the network and retry.'; exit 1 }
     Expand-Archive -Path $zip -DestinationPath $tmp -Force
     $pkg = Get-ChildItem $tmp -Directory | Where-Object { $_.Name -like '*-main' } | Select-Object -First 1
-    if (-not $pkg) { Write-Host '[X] 解压后未找到补丁目录'; exit 1 }
+    if (-not $pkg) { Write-Host '[X] Patch directory not found after extraction'; exit 1 }
     $core = Join-Path $pkg.FullName 'tools\patch-core.cjs'
-    if (-not (Test-Path $core)) { Write-Host '[X] 补丁引擎缺失'; exit 1 }
+    if (-not (Test-Path $core)) { Write-Host '[X] Patch engine missing'; exit 1 }
 
-    # ---- 2) 运行补丁引擎（免装 Node：借 ZCode 自带运行环境） ----
-    Write-Host '[i] 运行补丁引擎...'
+    # ---- 2) run patch engine (no Node.js needed: borrow ZCode's own runtime) ----
+    Write-Host '[i] Running patch engine...'
     $node = Get-Command node -ErrorAction SilentlyContinue
     if ($node) {
         & $node.Source $core install

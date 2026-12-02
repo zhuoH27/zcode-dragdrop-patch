@@ -16,6 +16,8 @@
 powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zcode-dragdrop-patch/main/install.ps1 | iex"
 ```
 
+> AI Agent 请按 [AGENTS.md](AGENTS.md) 的契约判定结果：退出码 + `ZDP-RESULT: INSTALLED / ALREADY-INSTALLED / NOT-ADAPTED / FAILED` 行（ASCII，任何控制台编码可靠）。
+
 **人类 / 双击：** 下载本仓库（绿色按钮 Code → Download ZIP），解压后双击 `install.bat`。
 
 > 安装会关闭并重启 ZCode，请先保存工作。改写 `Program Files` 需要管理员权限，脚本会自动请求提权。

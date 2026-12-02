@@ -9,18 +9,19 @@
 powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zcode-dragdrop-patch/main/install.ps1 | iex"
 ```
 
-- 成功标志：输出 **「安装完成」**，ZCode 自动重启（会先关闭 ZCode，请提醒用户保存工作）。
-- 已安装时输出 **「补丁已安装，无需重复」**，直接视为成功，不要重复安装。
-- 输出 **「未适配」** = 目标 ZCode 版本不匹配，脚本已自动中止且**未修改任何文件**。
-  此时停止操作并如实告知用户，不要尝试其他手段修改 ZCode。
+**结果判定：以退出码 + `ZDP-RESULT:` 行为准（ASCII，任何控制台编码下均可靠）。**
+中文输出仅为人读辅助，在 GBK 控制台可能乱码，不可作为判定依据。
+
+| 退出码 | 契约行 | 含义 | 你的动作 |
+|---|---|---|---|
+| 0 | `ZDP-RESULT: INSTALLED` | 安装成功，ZCode 自动重启 | 成功；提醒用户先保存工作（安装会先关闭 ZCode） |
+| 0 | `ZDP-RESULT: ALREADY-INSTALLED` | 已安装过，幂等无操作 | 视为成功，不要重复安装 |
+| 2 | `ZDP-RESULT: NOT-ADAPTED` | 版本不适配，**未修改任何文件** | 停止，如实告知用户，勿用其他手段改 ZCode |
+| 1 | `ZDP-RESULT: FAILED` | 失败（上方有详情），已自动回滚 | 报告输出内容；两次失败即如实上报，勿降级目标 |
 
 ## 验证
 
-再运行一次安装命令（幂等，会输出「补丁已安装，无需重复」），或：
-
-```powershell
-powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zcode-dragdrop-patch/main/install.ps1 | iex"   # 状态即结果
-```
+再运行一次安装命令（幂等，会输出 `ZDP-RESULT: ALREADY-INSTALLED`、exit 0），状态即结果。
 
 最终验证是行为验证：拖一个**文件夹**到 ZCode **侧边栏**，出现「释放以添加项目」高亮后松手，
 应自动以该文件夹创建/打开项目。拖**普通文件**到聊天框仍是附件（不应被拦截）。
@@ -31,12 +32,15 @@ powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zc
 powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zcode-dragdrop-patch/main/uninstall.ps1 | iex"
 ```
 
-成功标志：输出 **「卸载完成」**。恢复的是安装时自动创建的备份，可无损还原。
+- exit 0 + `ZDP-RESULT: UNINSTALLED` = 卸载成功（恢复安装时的备份，无损还原）。
+- exit 0 + `ZDP-RESULT: NOT-INSTALLED` = 本来就没有补丁，视为成功。
+- exit 1 + `ZDP-RESULT: FAILED` = 失败（如找不到备份），报告输出内容。
 
 ## 边界与安全
 
 - 安装会改写 `resources\app.asar`（改前自动备份为 `app.asar.bak_<时间戳>`）；除此之外不碰任何文件。
 - 安装/卸载会关闭并重启 ZCode —— 先提醒用户保存未保存的工作。
+- 结果判定只认退出码与 `ZDP-RESULT:` 行；中文提示仅供人读，可能乱码。
 - 需要写 `Program Files` 的权限：脚本会自动请求管理员提权；若被拒绝，提示用户「以管理员身份运行 PowerShell」后重试同一条命令。
 - 杀软可能拦截（补丁会改写安装目录文件）：提示用户放行，属预期行为。
 - 两次运行都失败时如实报告输出内容，不要降级目标（例如不要改为手动改文件）。

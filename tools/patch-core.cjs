@@ -36,7 +36,7 @@ const normEntry = (f) => f.replace(/^[\\/]+/, '').split(/[\\/]/).join('/');
 const toAsar = (f) => f.split('/').join(path.sep);
 
 function log(msg) { console.log(msg); }
-function fail(msg) { const e = new Error(msg); e.fatal = true; throw e; }
+function fail(msg, code) { const e = new Error(msg); e.fatal = true; e.code = code || 1; throw e; }
 
 // ---------- asar 库（vendored 于 tools/node_modules）----------
 let _asar = null;
@@ -219,6 +219,7 @@ async function cmdInstall(opts) {
   const st = await probe(asarLib, root);
   if (st.patchedMain && st.patchedBridge && st.patchedIife) {
     log('补丁已安装，无需重复。如需卸载: uninstall');
+    log('ZDP-RESULT: ALREADY-INSTALLED');
     return 0;
   }
   if (st.patchedMain || st.patchedBridge || st.patchedIife) fail('检测到不完整的旧补丁，请先运行 uninstall 恢复原版，再重新 install');
@@ -227,11 +228,11 @@ async function cmdInstall(opts) {
   log('校验 ZCode 版本适配 ...');
   let main = asarLib.extractFile(asarPath, toAsar(MAIN_FILE)).toString('utf8');
   let preload = asarLib.extractFile(asarPath, toAsar(PRELOAD_FILE)).toString('utf8');
-  if (!main.includes(MAIN_ANCHOR)) fail('当前 ZCode 版本未适配本补丁（主进程锚点不匹配，预期 4.1.2.11125）。未做任何修改。');
-  if (main.split(MAIN_ANCHOR).length !== 2) fail('主进程锚点不唯一，为安全起见中止');
-  for (const sym of ['function Qp(', 'function rm(']) if (!main.includes(sym)) fail('主进程缺少依赖符号 ' + sym + '，版本不适配，中止');
-  if (!preload.includes(PRELOAD_ANCHOR)) fail('preload 锚点不匹配，版本不适配，中止');
-  if (!preload.includes('getPathForFile')) fail('preload 缺少 getPathForFile，版本不适配，中止');
+  if (!main.includes(MAIN_ANCHOR)) fail('当前 ZCode 版本未适配本补丁（主进程锚点不匹配，预期 4.1.2.11125）。未做任何修改。', 2);
+  if (main.split(MAIN_ANCHOR).length !== 2) fail('主进程锚点不唯一，为安全起见中止', 2);
+  for (const sym of ['function Qp(', 'function rm(']) if (!main.includes(sym)) fail('主进程缺少依赖符号 ' + sym + '，版本不适配，中止', 2);
+  if (!preload.includes(PRELOAD_ANCHOR)) fail('preload 锚点不匹配，版本不适配，中止', 2);
+  if (!preload.includes('getPathForFile')) fail('preload 缺少 getPathForFile，版本不适配，中止', 2);
   const files = asarLib.listPackage(asarPath);
   const entryCount = files.length;
   const assets = files.map(normEntry).filter(f => f.startsWith('out/renderer/assets/') && f.endsWith('.js'));
@@ -240,7 +241,7 @@ async function cmdInstall(opts) {
     const s = asarLib.extractFile(asarPath, toAsar(f)).toString('utf8');
     if (s.includes('project-section') && s.length > biggest) { biggest = s.length; rbPath = f; }
   }
-  if (!rbPath) fail('未找到侧边栏渲染 bundle（含 project-section），版本不适配，中止');
+  if (!rbPath) fail('未找到侧边栏渲染 bundle（含 project-section），版本不适配，中止', 2);
   log('  适配通过（条目 ' + entryCount + '，渲染 bundle: ' + rbPath + '）');
 
   if (!opts.noStart) stopZcode(root);
@@ -301,6 +302,7 @@ async function cmdInstall(opts) {
       copyDir(builtUnpacked, unpackDir);
     }
     log('安装完成。');
+    log('ZDP-RESULT: INSTALLED');
     if (!opts.noStart) startZcode(root);
     log('测试：把一个文件夹拖到 ZCode 侧边栏，出现「释放以添加项目」后松手。');
     return 0;
@@ -325,6 +327,7 @@ async function cmdUninstall(opts) {
   const st = await probe(asarLib, root);
   if (st.probeOk && !st.patchedMain && !st.patchedBridge && !st.patchedIife) {
     log('补丁未安装（或已卸载过），无需操作');
+    log('ZDP-RESULT: NOT-INSTALLED');
     return 0;
   }
   if (!opts.noStart) stopZcode(root);
@@ -340,6 +343,7 @@ async function cmdUninstall(opts) {
     } catch (e) { log('  unpacked 恢复失败（一般不影响使用）: ' + e.message); }
   }
   log('卸载完成。');
+  log('ZDP-RESULT: UNINSTALLED');
   if (!opts.noStart) startZcode(root);
   return 0;
 }
@@ -356,6 +360,7 @@ async function cmdStatus() {
   const baks = fs.readdirSync(resDir).filter(f => /^app\.asar\.bak_/.test(f));
   log('备份: ' + (baks.length ? baks.length + ' 份（最近 ' + baks.sort().pop() + '）' : '无'));
   log('ZCode: ' + (zcodePids(root).length ? '运行中' : '未运行'));
+  log('ZDP-RESULT: ' + (patched ? 'INSTALLED' : (st.probeOk ? 'NOT-INSTALLED' : 'UNKNOWN')));
   return patched ? 0 : 1;
 }
 
@@ -372,6 +377,7 @@ async function cmdStatus() {
   } catch (e) {
     if (!e.fatal) console.error('错误: ' + (e && e.message ? e.message : e));
     else console.error('中止: ' + e.message);
-    process.exit(1);
+    console.log('ZDP-RESULT: ' + (e && e.code === 2 ? 'NOT-ADAPTED' : 'FAILED'));
+    process.exit(e && e.code ? e.code : 1);
   }
 })();
