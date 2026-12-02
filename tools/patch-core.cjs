@@ -3,8 +3,13 @@
 // ============================================================================
 // ZCode 拖拽建项目补丁 - 核心引擎（自动生成，请勿手改；生成器 make-patcher.cjs）
 // 功能：把「拖文件夹到侧边栏自动添加为项目」补丁打进本机已安装的 ZCode。
-// 平台：仅 Windows。版本：不锁版本号——任何 ZCode 版本都会尝试安装，
-// 注入点与依赖符号匹配即装；该版本内部结构不同时安全拒绝（不修改任何文件）。
+// 平台：仅 Windows。版本：不锁版本号——任何 ZCode 版本都会尝试安装。
+// v5 双轨适配：
+//   Plan A legacy-v4 ：旧版精确锚点命中 → 使用逐字节验证过的 v4 注入载荷；
+//   Plan B semantic  ：按语义锚点（OpenExternalFile / isValidLocalWorkspaceDirectory /
+//                      handleOpenWorkspacePath / notifyRendererReady 等稳定字符串）
+//                      自动发现当前构建的压缩标识符并现场生成注入代码（跨版本自适配）；
+//   两轨都不匹配 → 安全拒绝（exit 2 / NOT-ADAPTED，不修改任何文件）。
 //
 // 用法（通常由 install.bat / uninstall.bat 调用）：
 //   node patch-core.cjs install    打补丁（自动备份、失败自动回滚）
@@ -18,7 +23,8 @@ const path = require('path');
 const os = require('os');
 const { execFileSync, spawn } = require('child_process');
 
-// ---- 从已验证构建（来源 ZCode 4.1.2.11125）逐字节提取的注入内容 ----
+// ---- Plan A 载荷：从已验证构建（ZCode 4.1.2.11125）逐字节提取的注入内容 ----
+// ---- （legacy-v4 精确锚点快速通道；Plan B 由 discoverSemantic 现场生成） ----
 const MAIN_ANCHOR = "Re.handle(R.OpenExternalFile,async(n,s)=>Vf(s,e.logger,e.confirmExecutableFileOpen))";
 const MAIN_INSERT = ",Re.handle(\"zcode:open-workspace-from-drop\",async(n,s)=>{if(typeof s!==\"string\"||!Qp(s)){e.logger.warn(\"[drag-drop] \u62d6\u653e\u76ee\u5f55\u65e0\u6548\uff0c\u5df2\u5ffd\u7565\",{path:String(s).slice(0,300)});return{opened:!1}}e.logger.info(\"[drag-drop] \u6536\u5230\u62d6\u653e\u6253\u5f00\u5de5\u4f5c\u533a\u8bf7\u6c42\",{path:s});try{rm(s,e.logger,{allowWithoutReadyWindow:!0})}catch(t){e.logger.error(\"[drag-drop] \u6253\u5f00\u5931\u8d25\",{error:t instanceof Error?t.message:String(t)})}return{opened:!0}})";
 const PRELOAD_ANCHOR = ",notifyRendererReady:s(()=>y.ipcRenderer.send(v.RendererReady),\"notifyRendererReady\")";
@@ -38,6 +44,111 @@ const toAsar = (f) => f.split('/').join(path.sep);
 
 function log(msg) { console.log(msg); }
 function fail(msg, code) { const e = new Error(msg); e.fatal = true; e.code = code || 1; throw e; }
+
+// ---------- v5 语义锚点发现（跨版本自动适配） ----------
+// 稳定语义标记（字符串字面量与 keepNames 注解，不随压缩改名）：
+//   main    X.handle(Y.OpenExternalFile,async(a,b)=>Z(b,W.logger,W.confirmExecutableFileOpen))
+//           K(fn,"isValidLocalWorkspaceDirectory")  -> 目录校验函数（K 为 keepNames helper，名随构建变化）
+//           K(fn,"handleOpenWorkspacePath")         -> 打开工作区函数
+//   preload ,notifyRendererReady:h(()=>E.ipcRenderer.send(C.RendererReady),"notifyRendererReady")
+const RE_MAIN = /(\w+)\.handle\((\w+)\.OpenExternalFile,async\((\w+),(\w+)\)=>(\w+)\(\4,(\w+)\.logger,\6\.confirmExecutableFileOpen\)\)/g;
+const RE_PRELOAD = /,notifyRendererReady:(\w+)\(\(\)=>(\w+)\.ipcRenderer\.send\((\w+)\.RendererReady\),"notifyRendererReady"\)/g;
+const RE_KEEP_VALIDATOR = /\w+\((\w+),"isValidLocalWorkspaceDirectory"\)/g;
+const RE_KEEP_OPENFN = /\w+\((\w+),"handleOpenWorkspacePath"\)/g;
+const RE_OPENFN_CALL = /(\w+)\(\w+,(?:\w+\.)?\w+,\{allowWithoutReadyWindow:!0/g;
+
+function uniqueHit(re, text, label) {
+  re.lastIndex = 0;
+  const hits = [...text.matchAll(re)];
+  if (hits.length !== 1) fail('语义标记 ' + label + ' 命中 ' + hits.length + ' 次（期望 1），中止', 2);
+  return hits[0];
+}
+
+function discoverSemantic(main, preload) {
+  if (!preload.includes('getPathForFile')) fail('preload 缺少 getPathForFile（该版本内部结构不同），中止', 2);
+  const mh = uniqueHit(RE_MAIN, main, 'main.handle(OpenExternalFile)');
+  const registry = mh[1], scopeObj = mh[6];
+
+  // 打开工作区函数：keepNames 注解优先，调用点模式兜底
+  let openFn = null;
+  RE_KEEP_OPENFN.lastIndex = 0;
+  const ko = [...main.matchAll(RE_KEEP_OPENFN)];
+  if (ko.length === 1 && main.includes('function ' + ko[0][1] + '(')) {
+    openFn = ko[0][1];
+  } else {
+    RE_OPENFN_CALL.lastIndex = 0;
+    const names = [...new Set([...main.matchAll(RE_OPENFN_CALL)].map((h) => h[1]))];
+    if (names.length !== 1) fail('无法唯一确定打开工作区函数（候选: ' + (names.join(',') || '无') + '），中止', 2);
+    if (!main.includes('function ' + names[0] + '(')) fail('打开工作区函数定义缺失: ' + names[0] + '，中止', 2);
+    openFn = names[0];
+  }
+
+  // 目录校验函数：keepNames 注解优先，打开函数体守卫调用兜底。
+  // 兜底防错映射：只认有 function X( 声明的守卫候选；多个候选时优先选函数体
+  // 含目录语义（.isDirectory()/.statSync(）的那个；仍不唯一则拒绝猜测（安全拒绝）。
+  let validator = null;
+  RE_KEEP_VALIDATOR.lastIndex = 0;
+  const kv = [...main.matchAll(RE_KEEP_VALIDATOR)];
+  if (kv.length === 1 && main.includes('function ' + kv[0][1] + '(')) {
+    validator = kv[0][1];
+  } else {
+    const defIdx = main.indexOf('function ' + openFn + '(');
+    const win = defIdx >= 0 ? main.slice(defIdx, defIdx + 600) : '';
+    const cands = [...new Set([...win.matchAll(/if\(!(\w+)\(/g)].map((h) => h[1]))]
+      .filter((n) => main.includes('function ' + n + '('));
+    const fsLike = (n) => {
+      // 只看候选自身函数体（到下一个 function 声明为止），避免窗口越界看进邻近函数
+      const i = main.indexOf('function ' + n + '(');
+      const j = main.indexOf('function ', i + 1);
+      return /\.isDirectory\(\)|\.statSync\(|\.lstatSync\(/.test(main.slice(i, j < 0 ? i + 400 : j));
+    };
+    if (cands.length === 1) validator = cands[0];
+    else if (cands.length > 1) {
+      const fsCands = cands.filter(fsLike);
+      if (fsCands.length === 1) validator = fsCands[0];
+    }
+    if (!validator) fail('无法唯一确定目录校验函数（守卫候选: ' + (cands.join(',') || '无') + '），拒绝猜测，中止', 2);
+  }
+
+  const ph = uniqueHit(RE_PRELOAD, preload, 'preload.notifyRendererReady');
+  const helper = ph[1], electronObj = ph[2];
+
+  // 生成注入代码：自有绑定统一用 __zdp 前缀，避免与压缩标识符同名遮蔽
+  const mainInsert = ',' + registry + '.handle("zcode:open-workspace-from-drop",async(__zdpA,__zdpB)=>{if(typeof __zdpB!=="string"||!' + validator + '(__zdpB)){' + scopeObj + '.logger.warn("[drag-drop] 拖放目录无效，已忽略",{path:String(__zdpB).slice(0,300)});return{opened:!1}}' + scopeObj + '.logger.info("[drag-drop] 收到拖放打开工作区请求",{path:__zdpB});try{' + openFn + '(__zdpB,' + scopeObj + '.logger,{allowWithoutReadyWindow:!0})}catch(__zdpErr){' + scopeObj + '.logger.error("[drag-drop] 打开失败",{error:__zdpErr instanceof Error?__zdpErr.message:String(__zdpErr)})}return{opened:!0}})';
+  const preloadInsert = ',openDroppedWorkspace:' + helper + '(__zdpP=>' + electronObj + '.ipcRenderer.invoke("zcode:open-workspace-from-drop",__zdpP),"openDroppedWorkspace")';
+
+  // 生成代码语法自检（仅语法解析，不执行）
+  try {
+    new Function('return{' + preloadInsert.slice(1) + '}');
+    new Function('return async()=>{' + mainInsert.slice(1) + '}');
+  } catch (e) {
+    fail('生成代码语法自检失败: ' + e.message, 2);
+  }
+
+  return { mainAnchor: mh[0], mainInsert, preloadAnchor: ph[0], preloadInsert };
+}
+
+function resolvePlan(main, preload) {
+  // Plan A：legacy-v4 精确锚点（逐字节验证过的旧构建，命中即用原载荷）。
+  // 锚点唯一性两轨对称检查（重复锚点会插错对象）；结构校验与 Plan B 一致（getPathForFile）。
+  if (main.includes(MAIN_ANCHOR) && main.split(MAIN_ANCHOR).length === 2 &&
+      preload.includes(PRELOAD_ANCHOR) && preload.split(PRELOAD_ANCHOR).length === 2 &&
+      preload.includes('getPathForFile') &&
+      main.includes('function Qp(') && main.includes('function rm(')) {
+    return { plan: 'legacy-v4', mainAnchor: MAIN_ANCHOR, mainInsert: MAIN_INSERT, preloadAnchor: PRELOAD_ANCHOR, preloadInsert: PRELOAD_INSERT };
+  }
+  // Plan B：语义自动发现（标识符改名/结构微调可适配）
+  try {
+    const d = discoverSemantic(main, preload);
+    d.plan = 'semantic';
+    return d;
+  } catch (e) {
+    if (e && e.fatal && e.code === 2) {
+      fail('两轨适配均未命中（legacy-v4 精确锚点 + 语义锚点对该版本内部结构都不兼容）。未做任何修改。诊断: ' + e.message, 2);
+    }
+    throw e;
+  }
+}
 
 // ---------- asar 库（vendored 于 tools/node_modules）----------
 let _asar = null;
@@ -95,11 +206,11 @@ function psScript(body) {
   });
 }
 function zcodePids(root) {
-  const body = `$r = $env:ZP_ROOT; if (-not $r) { exit 0 }; Get-Process ZCode -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.ToLower().StartsWith($r) } | ForEach-Object { $_.Id }`;
+  const body = `$r = $env:ZP_ROOT; $sp = 0; if ($env:ZP_SELF) { $sp = [int]$env:ZP_SELF }; if (-not $r) { exit 0 }; Get-Process ZCode -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Id -ne $sp -and $_.Path.ToLower().StartsWith($r) } | ForEach-Object { $_.Id }`;
   try {
     const out = execFileSync('powershell', ['-NoProfile', '-Command', body], {
       encoding: 'utf8',
-      env: Object.assign({}, process.env, { ZP_ROOT: path.resolve(root).toLowerCase() }),
+      env: Object.assign({}, process.env, { ZP_ROOT: path.resolve(root).toLowerCase(), ZP_SELF: String(process.pid) }),
       stdio: ['ignore', 'pipe', 'ignore'],
     });
     return out.split(/\r?\n/).map(s => s.trim()).filter(Boolean).map(Number).filter(n => !isNaN(n));
@@ -109,11 +220,13 @@ function stopZcode(root) {
   const pids = zcodePids(root);
   if (!pids.length) { log('  ZCode 未在运行'); return; }
   log('  正在关闭 ZCode（请先保存未保存的工作）...');
-  const body = `$r = $env:ZP_ROOT; Get-Process ZCode -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.ToLower().StartsWith($r) } | Stop-Process -Force`;
+  // ZP_SELF 排除补丁进程自身：借 ZCode 运行时（ELECTRON_RUN_AS_NODE）执行时
+  // 本进程也叫 ZCode.exe，不排除会在关闭阶段把自己一起杀掉，永远到不了替换步骤
+  const body = `$r = $env:ZP_ROOT; $sp = 0; if ($env:ZP_SELF) { $sp = [int]$env:ZP_SELF }; Get-Process ZCode -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Id -ne $sp -and $_.Path.ToLower().StartsWith($r) } | Stop-Process -Force`;
   try {
     execFileSync('powershell', ['-NoProfile', '-Command', body], {
       encoding: 'utf8',
-      env: Object.assign({}, process.env, { ZP_ROOT: path.resolve(root).toLowerCase() }),
+      env: Object.assign({}, process.env, { ZP_ROOT: path.resolve(root).toLowerCase(), ZP_SELF: String(process.pid) }),
       stdio: ['ignore', 'ignore', 'ignore'],
     });
   } catch (_) {}
@@ -150,6 +263,27 @@ function latestBackup(root) {
   return baks.length ? path.join(res, baks[baks.length - 1]) : null;
 }
 
+// 还原 app.asar.unpacked 备份并消费之（rename 优先；失败退化复制并保留备份）。
+// 消费语义：还原完成后备份消失，后续 uninstall 的"未安装"快速返回不会重复
+// 还原旧备份、误伤 ZCode 更新带来的新 unpacked 内容。
+function restoreUnpacked(resDir) {
+  const baks = fs.readdirSync(resDir).filter(f => /^app\.asar\.unpacked\.bak_/.test(f)).sort();
+  if (!baks.length) return false;
+  const name = baks[baks.length - 1];
+  const src = path.join(resDir, name);
+  const cur = path.join(resDir, 'app.asar.unpacked');
+  try {
+    if (fs.existsSync(cur)) fs.rmSync(cur, { recursive: true, force: true });
+    try {
+      fs.renameSync(src, cur);
+    } catch (_) {
+      copyDir(src, cur); // rename 失败（如被占用）退化复制，保留备份
+    }
+    log('  已恢复 unpacked 目录（' + name + '）');
+    return true;
+  } catch (e) { log('  unpacked 恢复失败（一般不影响使用）: ' + e.message); return false; }
+}
+
 // ---------- 工具 ----------
 function copyDir(src, dst) {
   fs.mkdirSync(dst, { recursive: true });
@@ -168,12 +302,20 @@ function walkFiles(dir, base, out) {
   return out;
 }
 function replaceFile(src, dst) {
+  // 大文件先复制到临时名，再原子替换目标，缩小"删了还没拷完"的损坏窗口
+  const tmp = dst + '.zdpnew';
   for (let i = 0; i < 10; i++) {
     try {
-      if (fs.existsSync(dst)) fs.unlinkSync(dst);
-      fs.copyFileSync(src, dst);
+      fs.copyFileSync(src, tmp);
+      try {
+        fs.renameSync(tmp, dst);
+      } catch (_) {
+        if (fs.existsSync(dst)) fs.unlinkSync(dst);
+        fs.renameSync(tmp, dst);
+      }
       return;
     } catch (e) {
+      try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
       if (i === 9) throw e;
       try { execFileSync('powershell', ['-NoProfile', '-Command', 'Start-Sleep -Milliseconds 500'], { stdio: 'ignore' }); } catch (_) {}
     }
@@ -181,6 +323,28 @@ function replaceFile(src, dst) {
 }
 function sleepMs(ms) {
   try { execFileSync('powershell', ['-NoProfile', '-Command', `Start-Sleep -Milliseconds ${ms}`], { stdio: 'ignore' }); } catch (_) {}
+}
+
+// ---------- 渲染包 IIFE 尾部处理（幂等；语义见 src/test-plan.cjs 的 T1-T4） ----------
+// 防御：旧尾巴只允许出现在文件尾部区域。若标记出现在包中段（第三方补丁残留/
+// 结构变化），按"截断其后全部内容"的老逻辑会静默删除大量代码——改为拒绝安装。
+// 同时要求每个旧尾巴块形态完整（以 })(); 收尾）、块间仅空白，防止把尾巴后混入的
+// 其它代码一并删掉。
+const TAIL_REGION_MAX = 32 * 1024; // 单尾约 4KB；上限允许若干条积压旧尾巴
+function applyTail(rb, tail) {
+  let tIdx = rb.indexOf(TAIL_MARK);
+  if (tIdx < 0) return rb.replace(/\s+$/, '') + '\n\n' + tail;
+  if (rb.length - tIdx > TAIL_REGION_MAX) {
+    fail('渲染包中发现拖放尾标记但不在文件尾部（其后 ' + (rb.length - tIdx) + ' 字节），疑似第三方补丁残留或结构变化；为避免误删代码中止', 2);
+  }
+  const parts = rb.slice(tIdx).split(TAIL_MARK);
+  for (let i = 1; i < parts.length; i++) {
+    if (!/\}\)\(\);?\s*$/.test(parts[i])) {
+      fail('拖放尾标记后内容不是完整旧尾巴（混有其它代码），为避免误删代码中止', 2);
+    }
+  }
+  while ((tIdx = rb.indexOf(TAIL_MARK)) >= 0) rb = rb.slice(0, tIdx).replace(/\s+$/, '') + '\n';
+  return rb.replace(/\s+$/, '') + '\n\n' + tail;
 }
 
 // ---------- 状态检测（不解包，只读 asar 内三段标记） ----------
@@ -225,15 +389,11 @@ async function cmdInstall(opts) {
   }
   if (st.patchedMain || st.patchedBridge || st.patchedIife) fail('检测到不完整的旧补丁，请先运行 uninstall 恢复原版，再重新 install');
 
-  // ---- 注入点校验（不动任何文件；不按版本号拦截） ----
+  // ---- 注入点校验与适配规划（不动任何文件；不按版本号拦截） ----
   log('校验注入点匹配 ...');
   let main = asarLib.extractFile(asarPath, toAsar(MAIN_FILE)).toString('utf8');
   let preload = asarLib.extractFile(asarPath, toAsar(PRELOAD_FILE)).toString('utf8');
-  if (!main.includes(MAIN_ANCHOR)) fail('主进程注入点未找到（该版本内部结构与补丁不兼容）。未做任何修改。', 2);
-  if (main.split(MAIN_ANCHOR).length !== 2) fail('主进程注入点不唯一，为安全起见中止', 2);
-  for (const sym of ['function Qp(', 'function rm(']) if (!main.includes(sym)) fail('主进程缺少依赖符号 ' + sym + '（该版本内部结构不同），中止', 2);
-  if (!preload.includes(PRELOAD_ANCHOR)) fail('preload 注入点未找到（该版本内部结构不同），中止', 2);
-  if (!preload.includes('getPathForFile')) fail('preload 缺少 getPathForFile（该版本内部结构不同），中止', 2);
+  const pl = resolvePlan(main, preload);
   const files = asarLib.listPackage(asarPath);
   const entryCount = files.length;
   const assets = files.map(normEntry).filter(f => f.startsWith('out/renderer/assets/') && f.endsWith('.js'));
@@ -243,33 +403,32 @@ async function cmdInstall(opts) {
     if (s.includes('project-section') && s.length > biggest) { biggest = s.length; rbPath = f; }
   }
   if (!rbPath) fail('未找到侧边栏渲染 bundle（含 project-section，该版本内部结构不同），中止', 2);
-  log('  注入点校验通过（条目 ' + entryCount + '，渲染 bundle: ' + rbPath + '）');
+  log('  注入点校验通过（适配: ' + pl.plan + '，条目 ' + entryCount + '，渲染 bundle: ' + rbPath + '）');
 
-  if (!opts.noStart) stopZcode(root);
+  // 备份/解包/重打包均为只读阶段，ZCode 可继续运行；仅替换前短暂关闭，缩短中断窗口
   const bak = backupAsar(root);
 
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'zcode-dragdrop-'));
+  const unpackDir = path.join(resDir, 'app.asar.unpacked');
+  let stopped = false;
+  let ub = null; // unpacked 交换时的备份路径（交换开始后失败须回滚还原）
   try {
     log('解包 app.asar（约 1-2 分钟）...');
     asarLib.extractAll(asarPath, work);
-    const unpackDir = path.join(resDir, 'app.asar.unpacked');
     if (fs.existsSync(unpackDir)) copyDir(unpackDir, work); // 原生模块放回树内再打包
 
     log('注入补丁代码 ...');
     // main
-    const mi = main.indexOf(MAIN_ANCHOR);
-    main = main.slice(0, mi + MAIN_ANCHOR.length) + MAIN_INSERT + main.slice(mi + MAIN_ANCHOR.length);
+    const mi = main.indexOf(pl.mainAnchor);
+    main = main.slice(0, mi + pl.mainAnchor.length) + pl.mainInsert + main.slice(mi + pl.mainAnchor.length);
     fs.writeFileSync(path.join(work, MAIN_FILE), main, 'utf8');
     // preload
-    const pi = preload.indexOf(PRELOAD_ANCHOR);
-    preload = preload.slice(0, pi) + PRELOAD_INSERT + preload.slice(pi);
+    const pi = preload.indexOf(pl.preloadAnchor);
+    preload = preload.slice(0, pi) + pl.preloadInsert + preload.slice(pi);
     fs.writeFileSync(path.join(work, PRELOAD_FILE), preload, 'utf8');
-    // renderer：剥离旧 IIFE 尾巴（幂等），追加 v4
+    // renderer：剥离旧 IIFE 尾巴（幂等，仅限尾部区域——见 applyTail 防御），追加 v4
     const rbFull = path.join(work, rbPath);
-    let rb = fs.readFileSync(rbFull, 'utf8');
-    let tIdx;
-    while ((tIdx = rb.indexOf(TAIL_MARK)) >= 0) rb = rb.slice(0, tIdx).replace(/\s+$/, '') + '\n';
-    rb = rb.replace(/\s+$/, '') + '\n\n' + IIFE_TAIL;
+    const rb = applyTail(fs.readFileSync(rbFull, 'utf8'), IIFE_TAIL);
     new Function(IIFE_TAIL); // IIFE 语法自检
     fs.writeFileSync(rbFull, rb, 'utf8');
 
@@ -295,10 +454,12 @@ async function cmdInstall(opts) {
     }
     log('  校验通过（unpacked ' + (unpackedSame ? '一致，不替换' : '有差异，将替换并备份') + '）');
 
+    // 构建与校验全部完成后才短暂关闭 ZCode，随后立即替换并重启
+    if (!opts.noStart) { stopped = true; stopZcode(root); }
     log('替换 app.asar ...');
     replaceFile(outAsar, asarPath);
     if (!unpackedSame && fs.existsSync(builtUnpacked)) {
-      const ub = unpackDir + '.bak_' + new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+      ub = unpackDir + '.bak_' + new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
       if (fs.existsSync(unpackDir)) { fs.renameSync(unpackDir, ub); log('  已备份 unpacked -> ' + path.basename(ub)); }
       copyDir(builtUnpacked, unpackDir);
     }
@@ -311,6 +472,14 @@ async function cmdInstall(opts) {
     log('失败：' + e.message);
     log('正在回滚 ...');
     try { replaceFile(bak, asarPath); log('  已恢复备份，未造成破坏'); } catch (e2) { log('  回滚失败！请手动将 ' + bak + ' 复制为 app.asar'); }
+    if (ub) {
+      // unpacked 交换可能只做了一半：还原到交换前状态（与 asar 回滚保持一致）
+      try {
+        if (fs.existsSync(unpackDir)) fs.rmSync(unpackDir, { recursive: true, force: true });
+        if (fs.existsSync(ub)) { fs.renameSync(ub, unpackDir); log('  已还原 unpacked 目录'); }
+      } catch (e2) { log('  unpacked 回滚失败！请手动将 ' + ub + ' 还原为 app.asar.unpacked'); }
+    }
+    if (stopped) { try { startZcode(root); } catch (_) {} }
     throw e;
   } finally {
     try { fs.rmSync(work, { recursive: true, force: true }); } catch (_) {}
@@ -323,30 +492,36 @@ async function cmdUninstall(opts) {
   if (!root) fail('未找到 ZCode 安装目录');
   log('目标安装目录: ' + root);
   const resDir = path.join(root, 'resources');
-  const bak = latestBackup(root);
-  if (!bak) fail('未找到备份（app.asar.bak_*），无法卸载');
   const st = await probe(asarLib, root);
-  if (st.probeOk && !st.patchedMain && !st.patchedBridge && !st.patchedIife) {
+  const patched = st.patchedMain || st.patchedBridge || st.patchedIife;
+  // 安装中途失败/被杀可能残留 unpacked 备份（asar 已回滚但 unpacked 半新半旧），
+  // "未安装"快速返回前必须一并清理，否则原生模块目录损坏无人修复
+  const unBaks = fs.readdirSync(resDir).filter(f => /^app\.asar\.unpacked\.bak_/.test(f)).sort();
+  if (st.probeOk && !patched && !unBaks.length) {
     log('补丁未安装（或已卸载过），无需操作');
     log('ZDP-RESULT: NOT-INSTALLED');
     return 0;
   }
-  if (!opts.noStart) stopZcode(root);
-  log('恢复备份 ' + path.basename(bak) + ' ...');
-  replaceFile(bak, path.join(resDir, 'app.asar'));
-  const unpackedFlag = fs.readdirSync(resDir).filter(f => /^app\.asar\.unpacked\.bak_/.test(f)).sort();
-  if (unpackedFlag.length) {
-    const cur = path.join(resDir, 'app.asar.unpacked');
-    try {
-      if (fs.existsSync(cur)) fs.rmSync(cur, { recursive: true, force: true });
-      copyDir(path.join(resDir, unpackedFlag[unpackedFlag.length - 1]), cur);
-      log('  已恢复 unpacked 目录');
-    } catch (e) { log('  unpacked 恢复失败（一般不影响使用）: ' + e.message); }
+  const bak = latestBackup(root);
+  const needAsarRestore = patched || !st.probeOk;
+  if (needAsarRestore && !bak) fail('未找到备份（app.asar.bak_*），无法卸载');
+  let stopped = false;
+  try {
+    if (!opts.noStart) { stopped = true; stopZcode(root); }
+    if (needAsarRestore) {
+      log('恢复备份 ' + path.basename(bak) + ' ...');
+      replaceFile(bak, path.join(resDir, 'app.asar'));
+    }
+    if (unBaks.length) restoreUnpacked(resDir);
+    log(needAsarRestore ? '卸载完成。' : '残留备份已清理。');
+    log('ZDP-RESULT: ' + (needAsarRestore ? 'UNINSTALLED' : 'NOT-INSTALLED'));
+    if (!opts.noStart) startZcode(root);
+    return 0;
+  } catch (e) {
+    log('失败：' + e.message);
+    if (stopped) { try { startZcode(root); } catch (_) {} }
+    throw e;
   }
-  log('卸载完成。');
-  log('ZDP-RESULT: UNINSTALLED');
-  if (!opts.noStart) startZcode(root);
-  return 0;
 }
 
 async function cmdStatus() {
@@ -366,7 +541,7 @@ async function cmdStatus() {
 }
 
 // ---------- 入口 ----------
-(async () => {
+async function cliMain() {
   try {
     if (process.platform !== 'win32') fail('仅支持 Windows（当前平台: ' + process.platform + '）', 2);
     const cmd = process.argv[2] || 'status';
@@ -382,4 +557,6 @@ async function cmdStatus() {
     console.log('ZDP-RESULT: ' + (e && e.code === 2 ? 'NOT-ADAPTED' : 'FAILED'));
     process.exit(e && e.code ? e.code : 1);
   }
-})();
+}
+if (require.main === module) cliMain();
+module.exports = { resolvePlan, discoverSemantic, applyTail };
