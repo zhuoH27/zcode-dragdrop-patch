@@ -16,7 +16,7 @@
 powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zcode-dragdrop-patch/main/install.ps1 | iex"
 ```
 
-> AI Agent 请按 [AGENTS.md](AGENTS.md) 的契约判定结果：退出码 + `ZDP-RESULT: INSTALLED / ALREADY-INSTALLED / NOT-ADAPTED / FAILED` 行（ASCII，任何控制台编码可靠）。
+> AI Agent 请按 [AGENTS.md](AGENTS.md) 的契约判定结果：退出码 + `ZDP-RESULT:` 行（ASCII，任何控制台编码可靠）；完整状态表与无人值守用法见 [Agent 无人值守安装](#agent-无人值守安装)。
 
 **人类 / 双击：** 下载本仓库（绿色按钮 Code → Download ZIP），解压后双击 `install.bat`。
 
@@ -31,6 +31,46 @@ powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zc
 ```
 
 或双击 `uninstall.bat`。安装时会自动备份 `app.asar.bak_<时间戳>`，卸载即无损还原。
+
+## Agent 无人值守安装
+
+标准命令（Windows PowerShell / cmd，装完由引擎输出结果契约）：
+
+```powershell
+powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zcode-dragdrop-patch/main/install.ps1 | iex"
+```
+
+已克隆/解压本仓库时可直接跑引擎（免 Node：借 ZCode 自身运行时）：
+
+```bat
+set "ELECTRON_RUN_AS_NODE=1"
+"C:\Program Files\ZCode\ZCode.exe" tools\patch-core.cjs install --no-start
+```
+
+或有 Node.js 时 `node tools\patch-core.cjs install --no-start`（卸载换 `uninstall`，查询状态用 `status`）。
+
+**结果契约**（统一输出一行 `ZDP-RESULT:` + 退出码）：
+
+| 输出行 | 退出码 | 含义 |
+| --- | --- | --- |
+| `ZDP-RESULT: INSTALLED` | 0 | 安装完成（默认已自动重启 ZCode，`--no-start` 则不重启） |
+| `ZDP-RESULT: ALREADY-INSTALLED` | 0 | 已安装，幂等秒回，未改任何文件 |
+| `ZDP-RESULT: UNINSTALLED` | 0 | 卸载完成，已还原安装前备份 |
+| `ZDP-RESULT: NOT-INSTALLED` | 1 | 本就未安装，无需卸载（预期返回，非故障） |
+| `ZDP-RESULT: NOT-ADAPTED` | 2 | 当前 ZCode 版本结构不支持，安全拒绝，未改任何文件 |
+| `ZDP-RESULT: ELEVATED-RETRY` | 3 | 仅 install.ps1：已请求提权，终态在提权窗口报告（Agent 请改用管理员终端重跑） |
+| `ZDP-RESULT: FAILED` | 1 | 失败（上方有详情），已自动回滚 |
+
+**Agent 注意事项：**
+
+- 无人值守加 `--no-start`（完成后不自动重启；替换前仍会短暂关闭运行中的 ZCode）；
+  经 bat 入口时设 `ZDP_NOPAUSE=1` 跳过结尾暂停。
+- install/uninstall 默认经**树外接力**执行：用 WMI 在 ZCode 进程树外拉起干活引擎，
+  收尾关闭 ZCode 不会级联杀掉安装进程；`ZDP_NO_RELAY=1` 可跳过（确认不在 ZCode 进程树内时），
+  接力拉不起会自动降级直接执行并如实提示。
+- Git Bash 里传 Windows 路径务必加引号（裸反斜杠会被 shell 吃掉）：
+  `node tools/patch-core.cjs install --root "D:\Program Files\ZCode"`。
+- 幂等：重复安装返回 `ALREADY-INSTALLED`；重复卸载返回 `NOT-INSTALLED`（退出码 1，属预期）。
 
 ## 它如何工作
 
@@ -57,6 +97,19 @@ powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zc
 
 ### 版本记录
 
+- **v5.2**（2026-12-16）：面向 Agent 自动安装的稳定性/速度/便利性加固。① **树外接力**：
+  install/uninstall 默认经 WMI `Win32_Process.Create` 在 ZCode 进程树外拉起引擎干活（本进程只
+  转播输出/转出退出码，`ZP_PARENT` 保护转播者），收尾关闭 ZCode 不再级联杀掉安装进程；实测定位
+  根因——WMI 拉起的 powershell 在本机策略下创建后 100ms 内被杀（cmd.exe 正常）→ 接力壳改为
+  **cmd 批处理托管**，WMI 创建器经 `-EncodedCommand` 下发（整条链路零转义层、不依赖 powershell）。
+  ② `--no-start` 语义修正：只抑制完成后自动重启，不再跳过收尾关闭（运行中的 app.asar 被锁，
+  必须先关）。③ **快速重打包**：389MB 包不再全量解包/重打包——内容流原样拷贝、仅替换 3 个文件并
+  重算校验和，安装约 18 秒（原 4–5 分钟）；配独立校验网（条目集合 + 逐条 SHA256 与原包比对），
+  校验不过自动回退旧路径。④ 幂等快路径（`ALREADY-INSTALLED` 秒回）与结果契约扩展
+  （`UNINSTALLED`/`NOT-INSTALLED`/`ELEVATED-RETRY`）；install.bat/uninstall.bat 支持
+  `ZDP_NOPAUSE=1` 免暂停；install.ps1 提权分支补 `ZDP-RESULT: ELEVATED-RETRY` + 退出码 3
+  （原裸 `exit 0` 断约）。验证：26 项回归全绿；假 root 端到端经树外接力 install→
+  ALREADY-INSTALLED→uninstall（卸载后 SHA256 与原包逐字节一致）→install→status 全通过。
 - **v5.1**（2026-12-16）：依据测试者反馈修复两个 bug。① 双击 install.bat/uninstall.bat 闪退：
   失败提示 `echo (code %RC%)` 的括号未转义，cmd 在解析 `if (...)` 块时提前闭合报「此时不应有 .。」
   （成功路径同样中招）→ 转义为 `^(code %RC%^)`，并统一 bat 为 CRLF 入库（`.gitattributes` 固化）。

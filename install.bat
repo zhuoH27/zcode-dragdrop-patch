@@ -1,6 +1,7 @@
 @echo off
 rem ZCode Drag-Folder-to-Sidebar Patch - Install (double-click)
 rem Messages are ASCII-only on purpose (GBK console safety). See README.txt for Chinese docs.
+rem Set ZDP_NOPAUSE=1 to skip pause (unattended / AI-agent use).
 setlocal EnableExtensions
 cd /d "%~dp0"
 
@@ -24,7 +25,7 @@ set /p "ZCODE_EXE=Path: "
 :run
 if not exist "%ZCODE_EXE%" (
   echo [X] Invalid ZCode.exe path: "%ZCODE_EXE%"
-  pause
+  if not defined ZDP_NOPAUSE pause
   exit /b 1
 )
 for %%I in ("%ZCODE_EXE%") do set "ZCODE_ROOT=%%~dpI"
@@ -41,5 +42,5 @@ if not "%RC%"=="0" (
   echo     node "%~dp0tools\patch-core.cjs" install
 )
 echo.
-pause
+if not defined ZDP_NOPAUSE pause
 exit /b %RC%

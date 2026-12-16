@@ -6,6 +6,8 @@
 #   exit 0 + line "ZDP-RESULT: INSTALLED"         -> patch installed, ZCode restarted
 #   exit 0 + line "ZDP-RESULT: ALREADY-INSTALLED" -> already patched, nothing to do (idempotent)
 #   exit 2 + line "ZDP-RESULT: NOT-ADAPTED"       -> target ZCode version not supported; NO file was modified
+#   exit 3 + line "ZDP-RESULT: ELEVATED-RETRY"    -> admin elevation was requested; the elevated window
+#                                                    reports the final result (agents: rerun elevated instead)
 #   exit 1 + line "ZDP-RESULT: FAILED"            -> failure (details printed above); auto rollback done
 # Supported: any ZCode version on Windows (anchor-based; refuses safely on incompatible builds).
 # This file must stay ASCII-only / BOM-less UTF-8 (a BOM breaks "irm | iex").
@@ -42,7 +44,8 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin -and $root -match 'Program Files' -and -not $env:ZDP_ELEVATED) {
     Write-Host '[i] Admin rights required, requesting elevation...'
     Start-Process powershell -Verb RunAs -ArgumentList "-NoProfile", "-Command", "`$env:ZDP_ELEVATED=1; irm https://raw.githubusercontent.com/$repo/main/install.ps1 | iex"
-    exit 0
+    Write-Host 'ZDP-RESULT: ELEVATED-RETRY'
+    exit 3
 }
 
 # ---- 1) download source package (with retry) ----

@@ -173,6 +173,176 @@ t('P5 调用点第二实参为成员表达式仍可发现 openFn', () => {
   if (!pl.mainInsert.includes('pp(__zdpB,ww.logger,{allowWithoutReadyWindow:!0})')) throw new Error('openFn call not synthesized');
 });
 
+// ==== 快速重打包（fast-repack）：FR1-FR5 ====
+// fixture asar 由测试独立手写（不调用引擎写入器），引擎解析/写入后用
+// @electron/asar 公共 API + 独立哈希实现交叉验证，防「同错互证」。
+const crypto = require('crypto');
+const engine = require(path.join(__dirname, '..', 'tools', 'patch-core.cjs'));
+// @electron/asar 是纯 ESM 包（无 main，仅 exports），目录 require 解析不到；直接按文件加载
+const asarLib = require(path.join(__dirname, '..', 'tools', 'node_modules', '@electron', 'asar', 'lib', 'asar.js'));
+function testInteg(buf) {
+  const hash = crypto.createHash('sha256').update(buf).digest('hex');
+  const blocks = [];
+  for (let o = 0; o < buf.length; o += 4194304) blocks.push(crypto.createHash('sha256').update(buf.subarray(o, o + 4194304)).digest('hex'));
+  if (!blocks.length) blocks.push(hash);
+  return { algorithm: 'SHA256', hash, blockSize: 4194304, blocks };
+}
+// 手写 fixture asar：layout = [{path,data,unpacked?,gapBefore?}]，gapBefore 字节原样插入内容流
+function makeFixtureAsar(file, layout) {
+  const root = { files: {} };
+  const chunks = [];
+  let off = 0;
+  for (const it of layout) {
+    const node = {};
+    if (it.gapBefore) { chunks.push(it.gapBefore); off += it.gapBefore.length; }
+    if (it.unpacked) {
+      node.size = it.data.length; node.unpacked = true; node.integrity = testInteg(it.data);
+    } else {
+      node.size = it.data.length; node.offset = String(off); node.integrity = testInteg(it.data);
+      chunks.push(it.data); off += it.data.length;
+    }
+    let dir = root;
+    const parts = it.path.split('/');
+    for (let i = 0; i < parts.length - 1; i++) { dir.files[parts[i]] = dir.files[parts[i]] || { files: {} }; dir = dir.files[parts[i]]; }
+    dir.files[parts[parts.length - 1]] = node;
+  }
+  const json = JSON.stringify(root);
+  const jsonLen = Buffer.byteLength(json);
+  const pad = (4 - jsonLen % 4) % 4;
+  const hdrBuf = Buffer.alloc(8 + jsonLen + pad);
+  hdrBuf.writeUInt32LE(4 + jsonLen + pad, 0);
+  hdrBuf.writeUInt32LE(jsonLen, 4);
+  hdrBuf.write(json, 8);
+  const sizeBuf = Buffer.alloc(8);
+  sizeBuf.writeUInt32LE(4, 0);
+  sizeBuf.writeUInt32LE(hdrBuf.length, 4);
+  fs.writeFileSync(file, Buffer.concat([sizeBuf, hdrBuf, ...chunks]));
+}
+
+t('FR1 快速重打包往返：替换生效、未变更条目字节不变（vendor 解析交叉验证）', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zdp-fr1-'));
+  try {
+    const orig = path.join(dir, 'orig.asar');
+    makeFixtureAsar(orig, [
+      { path: 'out/main/index.js', data: Buffer.from('MAIN-ORIG;') },
+      { path: 'out/preload/index.cjs', data: Buffer.from('PRE-ORIG;') },
+      { path: 'out/renderer/bundle.js', data: Buffer.from('RB-ORIG;') },
+      { path: 'empty.txt', data: Buffer.alloc(0) },
+      { path: 'native/x.node', data: Buffer.from('NATIVE'), unpacked: true },
+    ]);
+    const subs = {
+      'out/main/index.js': Buffer.from('MAIN-PATCHED-LONGER;'),
+      'out/renderer/bundle.js': Buffer.from('RB-PATCHED;'),
+    };
+    const out = path.join(dir, 'out.asar');
+    engine.buildPatchedAsarFast(orig, out, subs);
+    engine.verifyAgainstOriginal(asarLib, orig, out, subs);
+    // vendor 公共 API 独立读取
+    const names = asarLib.listPackage(out).map((f) => f.replace(/^[\\/]+/, '').split(/[\\/]/).join('/')).sort();
+    // listPackage 含目录条目
+    const want = ['empty.txt', 'native', 'native/x.node', 'out', 'out/main', 'out/main/index.js', 'out/preload', 'out/preload/index.cjs', 'out/renderer', 'out/renderer/bundle.js'];
+    if (JSON.stringify(names) !== JSON.stringify(want)) throw new Error('entry set mismatch: ' + names.join(','));
+    const rd = (p) => asarLib.extractFile(out, p.split('/').join(path.sep)).toString('utf8');
+    if (rd('out/main/index.js') !== 'MAIN-PATCHED-LONGER;') throw new Error('main not substituted');
+    if (rd('out/preload/index.cjs') !== 'PRE-ORIG;') throw new Error('preload changed unexpectedly');
+    if (rd('out/renderer/bundle.js') !== 'RB-PATCHED;') throw new Error('renderer not substituted');
+    if (rd('empty.txt') !== '') throw new Error('zero-size entry broken');
+    // unpacked 条目类型保留（无 offset、仍 unpacked）
+    const hdr = engine.parseAsarHeader(out);
+    const ents = new Map(engine.collectEntries(hdr.header).map((e) => [e.path, e.node]));
+    if (!ents.get('native/x.node').unpacked || ents.get('native/x.node').offset !== undefined) throw new Error('unpacked entry not preserved');
+    // 替换条目 integrity 已重算
+    const mi = ents.get('out/main/index.js');
+    if (!mi.integrity || mi.integrity.hash !== testInteg(subs['out/main/index.js']).hash) throw new Error('integrity not recomputed');
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
+t('FR2 sha256Integrity 与独立实现一致（空/小/跨 4MB 分块）', () => {
+  for (const buf of [Buffer.alloc(0), Buffer.from('abc'), Buffer.alloc(4194304, 7), Buffer.alloc(4194304 + 10, 9)]) {
+    const a = engine.sha256Integrity(buf), b = testInteg(buf);
+    if (a.hash !== b.hash || JSON.stringify(a.blocks) !== JSON.stringify(b.blocks) || a.blockSize !== b.blockSize) {
+      throw new Error('integrity mismatch for size ' + buf.length);
+    }
+  }
+});
+
+t('FR3 未变更条目被篡改：校验网必须拦下', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zdp-fr3-'));
+  try {
+    const orig = path.join(dir, 'orig.asar');
+    makeFixtureAsar(orig, [
+      { path: 'a.txt', data: Buffer.from('AAA') },
+      { path: 'b.txt', data: Buffer.from('BBB') },
+    ]);
+    const out = path.join(dir, 'out.asar');
+    engine.buildPatchedAsarFast(orig, out, { 'a.txt': Buffer.from('AAA-PATCHED') });
+    // 篡改 b.txt 的内容字节
+    const hdr = engine.parseAsarHeader(out);
+    const b = engine.collectEntries(hdr.header).find((e) => e.path === 'b.txt');
+    const fd = fs.openSync(out, 'r+');
+    try { fs.writeSync(fd, Buffer.from('X'), 0, 1, hdr.contentStart + Number(b.node.offset)); } finally { fs.closeSync(fd); }
+    let threw = false;
+    try { engine.verifyAgainstOriginal(asarLib, orig, out, { 'a.txt': Buffer.from('AAA-PATCHED') }); } catch (_) { threw = true; }
+    if (!threw) throw new Error('tampered entry passed verification');
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
+t('FR4 原始间隙字节保留，替换后偏移重排仍可读', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zdp-fr4-'));
+  try {
+    const orig = path.join(dir, 'orig.asar');
+    makeFixtureAsar(orig, [
+      { path: 'a.txt', data: Buffer.from('AAA') },
+      { path: 'b.txt', data: Buffer.from('BBB'), gapBefore: Buffer.from('GAP!') },
+    ]);
+    const out = path.join(dir, 'out.asar');
+    const subs = { 'a.txt': Buffer.from('A-PATCHED-OVERSIZED') };
+    engine.buildPatchedAsarFast(orig, out, subs);
+    engine.verifyAgainstOriginal(asarLib, orig, out, subs);
+    const rd = (p) => asarLib.extractFile(out, p.split('/').join(path.sep)).toString('utf8');
+    if (rd('a.txt') !== 'A-PATCHED-OVERSIZED') throw new Error('a not substituted');
+    if (rd('b.txt') !== 'BBB') throw new Error('b broken after offset shift');
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+  }
+});
+
+t('FR5 relay 包装器：树外参数/自排除/启动标记/退出码落盘齐全', () => {
+  const wrap = engine.buildRelayWrap("C:\\Program Files\\ZCode\\ZCode.exe", 'D:\\a b\\p.cjs', ['install', '--root', "E:\\x y\\Z"], 'C:\\l o\\r.log', 'C:\\l o\\r.exit', 'C:\\l o\\r.marker', true, 4321);
+  for (const want of ['ZDP_RELAY_CHILD', 'ZP_PARENT=4321', 'ELECTRON_RUN_AS_NODE', '"C:\\Program Files\\ZCode\\ZCode.exe"', '"E:\\x y\\Z"', '2>&1', 'errorlevel', 'r.marker']) {
+    if (!wrap.includes(want)) throw new Error('missing: ' + want);
+  }
+  // marker 必须是首行动作（先于引擎调用）
+  const lines = wrap.split('\r\n');
+  if (lines[1].indexOf('marker') < 0) throw new Error('marker is not the first action: ' + lines[1]);
+  // 中继链路禁用 powershell（WMI 拉起的 powershell 在部分环境被策略秒杀，cmd 批处理托管）
+  if (wrap.toLowerCase().indexOf('powershell') >= 0) throw new Error('wrap must not use powershell');
+  const wrap2 = engine.buildRelayWrap("C:\\a%b\\x.exe", 'p.cjs', ['status'], 'l', 'e', 'm', false, 1);
+  if (!wrap2.includes('a%%b')) throw new Error('percent not escaped for bat');
+  if (wrap2.includes('ELECTRON_RUN_AS_NODE')) throw new Error('electron env should not be set');
+});
+
+t('FR6 接力启动引号免疫：cmd 目标经 EncodedCommand 下发、载荷可还原', () => {
+  const wrapF = 'C:\\tmp x\\relay-wrap.bat';
+  const cl = engine.buildRelayCl(wrapF);
+  // WMI 目标必须是 cmd.exe 托管批处理，不得出现 powershell
+  if (cl.indexOf('cmd /c ') !== 0) throw new Error('cl must start with cmd /c: ' + cl);
+  if (cl.toLowerCase().indexOf('powershell') >= 0) throw new Error('cl must not use powershell');
+  if (cl.indexOf(wrapF) < 0) throw new Error('cl missing wrap path');
+  // WMI 创建器经 -EncodedCommand（UTF-16LE base64）下发：载荷可还原、零转义层
+  const launch = engine.buildRelayLaunch(cl);
+  for (const want of ['Win32_Process', 'MethodName Create', 'ReturnValue']) {
+    if (launch.indexOf(want) < 0) throw new Error('launch missing: ' + want);
+  }
+  if (launch.indexOf("'" + cl + "'") < 0) throw new Error('launch must embed cl as single-quoted literal');
+  const b64 = Buffer.from(launch, 'utf16le').toString('base64');
+  if (Buffer.from(b64, 'base64').toString('utf16le') !== launch) throw new Error('EncodedCommand round-trip broken');
+});
+
 // ==== 生成物防漂移：模板+载荷重新生成须与 tools/patch-core.cjs 逐字节一致 ====
 t('生成物与模板重新生成恒等（防漂移）', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zdp-regen-'));
