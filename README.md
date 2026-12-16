@@ -57,6 +57,15 @@ powershell -NoProfile -Command "irm https://raw.githubusercontent.com/zhuoH27/zc
 
 ### 版本记录
 
+- **v5.1**（2026-12-16）：依据测试者反馈修复两个 bug。① 双击 install.bat/uninstall.bat 闪退：
+  失败提示 `echo (code %RC%)` 的括号未转义，cmd 在解析 `if (...)` 块时提前闭合报「此时不应有 .。」
+  （成功路径同样中招）→ 转义为 `^(code %RC%^)`，并统一 bat 为 CRLF 入库（`.gitattributes` 固化）。
+  ② 安装在语义适配通过后报 `ENOENT … not found in app.asar`：Electron 44 借 ZCode 运行时执行时仍
+  启用 asar fs 拦截，裸 fs 算子被按「asar 内部路径」解析 → 引擎顶部 `process.noAsar = true` 显式关闭
+  （纯 Node 环境无副作用）；另修退出码类型（`e.code` 可能是 `'ENOENT'` 字符串，只接受数字）、
+  失败时打印完整堆栈、解包失败补充修复指引。验证：假 root 端到端（Electron 运行时）安装/状态/
+  卸载往返通过，卸载后 SHA256 与原包逐字节一致；20 项回归全绿；对 2026-12-14 新构建只读探测
+  语义适配可命中（`PLAN: semantic`）。
 - **v5**（2026-12-02）：双轨适配（语义锚点自动发现 + 旧版精确锚点保真回退）；安装顺序重排为短中断
   窗口；`replaceFile` 原子替换；`make-patcher.cjs` 支持无 full-extract 时从现有生成物回读载荷；
   新增 `src/test-plan.cjs` 回归测试（20 项）。红队自审加固：unpacked 交换失败自动回滚、卸载清理

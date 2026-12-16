@@ -18,6 +18,12 @@
 // 环境变量 ZCODE_ROOT 或参数 --root <dir> 可指定 ZCode 安装目录。
 // 本脚本不包含任何 ZCode 程序代码；补丁由脚本在本机对已安装的 ZCode 生成。
 // ============================================================================
+// Electron 44 在 ELECTRON_RUN_AS_NODE（借 ZCode 运行时执行）下仍启用 asar fs 拦截：
+// 路径以 .asar 结尾的裸 fs 算子会被按「asar 内部路径」解析——copyFileSync/readFileSync/
+// openSync 抛 `ENOENT,  not found in <archive>`，statSync 静默返回 size 0。本引擎自管
+// asar（用 @electron/asar 解析），必须显式关闭该层；纯 Node 环境下此属性无副作用。
+process.noAsar = true;
+
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -414,7 +420,11 @@ async function cmdInstall(opts) {
   let ub = null; // unpacked 交换时的备份路径（交换开始后失败须回滚还原）
   try {
     log('解包 app.asar（约 1-2 分钟）...');
-    asarLib.extractAll(asarPath, work);
+    try {
+      asarLib.extractAll(asarPath, work);
+    } catch (e2) {
+      fail('解包 app.asar 失败（若 app.asar.unpacked 与 app.asar 来自不同版本或更新未完成，请先修复/重装 ZCode 再重试）: ' + e2.message, 1);
+    }
     if (fs.existsSync(unpackDir)) copyDir(unpackDir, work); // 原生模块放回树内再打包
 
     log('注入补丁代码 ...');
@@ -554,8 +564,10 @@ async function cliMain() {
   } catch (e) {
     if (!e.fatal) console.error('错误: ' + (e && e.message ? e.message : e));
     else console.error('中止: ' + e.message);
+    if (e && e.stack) console.error(e.stack);
     console.log('ZDP-RESULT: ' + (e && e.code === 2 ? 'NOT-ADAPTED' : 'FAILED'));
-    process.exit(e && e.code ? e.code : 1);
+    // e.code 可能是系统错误字符串（如 'ENOENT'），只接受数字作为退出码
+    process.exit(typeof (e && e.code) === 'number' ? e.code : 1);
   }
 }
 if (require.main === module) cliMain();

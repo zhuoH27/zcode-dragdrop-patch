@@ -36,7 +36,7 @@ set "ELECTRON_RUN_AS_NODE=1"
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
   echo.
-  echo [X] Install failed (code %RC%).
+  echo [X] Install failed ^(code %RC%^).
   echo     If Node.js is installed you can retry with:
   echo     node "%~dp0tools\patch-core.cjs" install
 )

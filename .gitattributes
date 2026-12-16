@@ -1,0 +1,3 @@
+# .bat 必须以 CRLF 入库：GitHub ZIP 按 blob 原样打包，LF 的 bat 在部分 cmd 版本下解析不稳。
+# -text 关闭换行归一化，确保入库字节即 CRLF。
+*.bat -text
